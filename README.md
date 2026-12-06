@@ -14,8 +14,24 @@ Run `node replay.mjs helm ../renovate`. The registry returns an index with an ET
 
 At the pinned commit, the next lookup requests the full index. The assertion expects the saved ETag in `If-None-Match`, which lets the registry return HTTP 304 and the datasource reuse the chart version already on disk.
 
+To compare the same requests against the fix, check out [the Helm PR](https://github.com/renovatebot/renovate/pull/48671).
+
+```sh
+git -C ../renovate fetch origin refs/pull/48671/head
+git -C ../renovate checkout --detach FETCH_HEAD
+node replay.mjs helm ../renovate
+```
+
 ## RPM
 
 Run `node replay.mjs rpm ../renovate`. Two packages share one compressed primary index. Its filename includes the SHA-256 checksum advertised in `repomd.xml`, and the registry returns HTTP 405 for `HEAD`.
 
 At the pinned commit, the first lookup downloads the manifest and the primary archive. The second lookup sends `HEAD` and downloads the archive again. The assertion expects the first two downloads to cover both lookups.
+
+To compare the same requests against the fix, check out [the RPM PR](https://github.com/renovatebot/renovate/pull/48672).
+
+```sh
+git -C ../renovate fetch origin refs/pull/48672/head
+git -C ../renovate checkout --detach FETCH_HEAD
+node replay.mjs rpm ../renovate
+```
