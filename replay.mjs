@@ -9,8 +9,8 @@ import { resolve, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const [kind, checkout] = process.argv.slice(2);
-if (!['helm', 'rpm'].includes(kind) || !checkout) {
-  throw new Error('Usage: node replay.mjs helm|rpm /path/to/renovate');
+if (!['helm', 'rpm', 'crate'].includes(kind) || !checkout) {
+  throw new Error('Usage: node replay.mjs helm|rpm|crate /path/to/renovate');
 }
 const root = resolve(checkout);
 const load = (path) => import(pathToFileURL(join(root, 'lib', path)));
@@ -113,8 +113,47 @@ async function replayRpm() {
   assert.deepEqual(requests, ['GET repomd.xml', 'GET primary']);
 }
 
+async function replayCrate() {
+  const { CrateDatasource } = await load('modules/datasource/crate/index.ts');
+  const registry = nock('https://index.crates.io');
+  registry.get('/config.json').reply(200, { dl: 'https://static.crates.io/crates' });
+  const requests = [];
+  let currentVersion = '1.0.0';
+  registry.persist().get('/de/mo/demo').reply(function () {
+    const validator = this.req.headers['if-none-match'];
+    const etag = '"' + currentVersion + '"';
+    if (validator === etag) {
+      requests.push([validator, 304]);
+      return [304, ''];
+    }
+    requests.push([validator ?? 'unconditional', 200]);
+    const body = JSON.stringify({ name: 'demo', vers: currentVersion, yanked: false });
+    return [200, body, { etag }];
+  });
+  const config = { packageName: 'demo', registryUrl: 'sparse+https://index.crates.io/' };
+  async function lookup() {
+    memory.init();
+    const result = await new CrateDatasource().getReleases(config);
+    assert.equal(result.releases[0].version, currentVersion);
+  }
+  await lookup();
+  await lookup();
+  mock.timers.tick(31 * 60_000);
+  await lookup();
+  currentVersion = '1.1.0';
+  mock.timers.tick(31 * 60_000);
+  await lookup();
+  console.log('Cargo sparse-index requests:', requests);
+  assert.deepEqual(requests, [
+    ['unconditional', 200],
+    ['"1.0.0"', 304],
+    ['"1.0.0"', 200],
+  ]);
+}
+
 try {
   if (kind === 'helm') await replayHelm();
+  else if (kind === 'crate') await replayCrate();
   else await replayRpm();
 } finally {
   mock.timers.reset();
