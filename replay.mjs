@@ -9,8 +9,8 @@ import { resolve, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const [kind, checkout] = process.argv.slice(2);
-if (!['helm', 'rpm', 'crate'].includes(kind) || !checkout) {
-  throw new Error('Usage: node replay.mjs helm|rpm|crate /path/to/renovate');
+if (!['helm', 'rpm', 'crate', 'maven', 'sbt'].includes(kind) || !checkout) {
+  throw new Error('Usage: node replay.mjs helm|rpm|crate|maven|sbt /path/to/renovate');
 }
 const root = resolve(checkout);
 const load = (path) => import(pathToFileURL(join(root, 'lib', path)));
@@ -151,9 +151,67 @@ async function replayCrate() {
   ]);
 }
 
+const mavenMetadata = '<metadata><versioning><versions><version>1.0</version></versions></versioning></metadata>';
+
+async function replayMaven() {
+  const { getPkgReleases } = await load('modules/datasource/index.ts');
+  const { postprocessRelease } = await load('modules/datasource/postprocess-release.ts');
+  const registryUrl = 'https://maven.example';
+  const packageName = 'org.example:demo';
+  const config = { datasource: 'maven', versioning: 'maven', packageName, registryUrl };
+  const registry = nock(registryUrl);
+  registry.get('/org/example/demo/maven-metadata.xml').reply(200, mavenMetadata);
+  let present = false;
+  const replies = [];
+  registry.persist().get('/org/example/demo/1.0/demo-1.0.pom').reply(() => {
+    const status = present ? 200 : 404;
+    replies.push(status);
+    return [status, present ? '<project/>' : ''];
+  });
+  const result = await getPkgReleases({ ...config, registryUrls: [registryUrl] });
+  assert.equal(result.releases[0].version, '1.0');
+  assert.equal(await postprocessRelease(config, result.releases[0]), null);
+  console.log('POM responses during discovery and validation:', replies);
+  assert.deepEqual(replies, [404]);
+  memory.init();
+  present = true;
+  assert.equal((await postprocessRelease(config, { version: '1.0' })).version, '1.0');
+  assert.deepEqual(replies, [404, 200]);
+}
+
+async function replaySbt() {
+  const { getPkgReleases } = await load('modules/datasource/index.ts');
+  const { postprocessRelease } = await load('modules/datasource/postprocess-release.ts');
+  const registryUrl = 'https://sbt.example';
+  const packageName = 'org.example:demo_2.13';
+  const config = { datasource: 'sbt-package', versioning: 'ivy', packageName, registryUrl };
+  const registry = nock(registryUrl);
+  const requests = [];
+  const metadataPath = '/org/example/demo_2.13/maven-metadata.xml';
+  const pomPath = '/org/example/demo_2.13/1.0/demo_2.13-1.0.pom';
+  registry.persist().get(/.*/).reply((path) => {
+    requests.push(path);
+    if (path === metadataPath) return [200, mavenMetadata];
+    if (path === pomPath) return [200, '<project/>', { 'last-modified': 'Wed, 01 Jan 2025 00:00:00 GMT' }];
+    return [404, ''];
+  });
+  for (let i = 0; i < 2; i++) {
+    memory.init();
+    const result = await getPkgReleases({ ...config, registryUrls: [registryUrl] });
+    assert.equal(result.releases[0].version, '1.0');
+  }
+  console.log('Exact Scala coordinate, cold and warm requests:', requests);
+  assert.deepEqual(requests, [metadataPath, pomPath]);
+  const release = await postprocessRelease(config, { version: '1.0' });
+  assert.equal(release.releaseTimestamp, '2025-01-01T00:00:00.000Z');
+  assert.deepEqual(requests, [metadataPath, pomPath]);
+}
+
 try {
   if (kind === 'helm') await replayHelm();
   else if (kind === 'crate') await replayCrate();
+  else if (kind === 'maven') await replayMaven();
+  else if (kind === 'sbt') await replaySbt();
   else await replayRpm();
 } finally {
   mock.timers.reset();
